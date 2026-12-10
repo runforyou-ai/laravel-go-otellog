@@ -7,10 +7,6 @@
 //			otellog.New(),
 //		},
 //	}
-//
-// 在 main.go 中使用 otellog.Run 确保短命命令与停机阶段刷盘：
-//
-//	otellog.Run(bootstrap.Options())
 package otellog
 
 import (
@@ -21,6 +17,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,7 +25,7 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
-	"go.laravel.com/console"
+	"go.laravel.com/schedule"
 	"go.laravel.com/web"
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/otel/attribute"
@@ -151,7 +148,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 
 	otelHandler := otelslog.NewHandler(resolved.scopeName, otelslog.WithLoggerProvider(provider))
 	wrappedHandler := levelFilteredHandler{
-		inner:     web.LogHandler(otlpTraceAttrStripper{Handler: otelHandler}),
+		inner:     web.LogHandler(otlpRecordAdapter{Handler: otelHandler}),
 		base:      resolved.baseLevel,
 		overrides: resolved.levelOverrides,
 	}
@@ -165,6 +162,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		RunOnShutdown: true,
 		Run:           p.ForceFlush,
 	})
+	app.Listeners(laravel.Listen(func(ctx context.Context, _ schedule.TaskFinished) error {
+		return p.ForceFlush(ctx)
+	}))
 	return nil
 }
 
@@ -219,41 +219,6 @@ func (p *Package) resetProvider() error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return provider.Shutdown(ctx)
-}
-
-// Run 创建并运行应用，在 app.Close 后依次关闭 options.Packages 中的全部 *otellog.Package 以刷出末尾与短命命令日志。
-func Run(options laravel.Options) {
-	app, err := laravel.New(options)
-	if err == nil {
-		err = app.Run(context.Background())
-		_ = app.Close()
-	}
-	shutdownPackages(context.Background(), options.Packages)
-	if err == nil {
-		return
-	}
-
-	code := 1
-	if exit, ok := errors.AsType[*console.ExitError](err); ok {
-		code, err = exit.Code, exit.Err
-	}
-	if err != nil {
-		console.New(nil, os.Stdout, os.Stderr).Error(err.Error())
-	}
-	if panicked, ok := errors.AsType[*web.PanicError](err); ok {
-		_, _ = os.Stderr.Write(panicked.Stack)
-	}
-	os.Exit(code)
-}
-
-func shutdownPackages(ctx context.Context, pkgs []laravel.Package) {
-	for _, item := range pkgs {
-		if p, ok := item.(*Package); ok {
-			if err := p.Shutdown(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "otellog: shutdown failed: %v\n", err)
-			}
-		}
-	}
 }
 
 type resolvedSettings struct {
@@ -498,33 +463,90 @@ func callerPackage(pc uintptr) string {
 	return prefix + pkgPart
 }
 
-// otlpTraceAttrStripper 在存在有效 Trace 上下文时移除冗余字符串 trace_id/span_id 属性，交由 otelslog 写入原生 Trace 字段。
-type otlpTraceAttrStripper struct {
+// otlpRecordAdapter 在存在有效 Trace 上下文时移除冗余字符串 trace_id/span_id 属性，并将自定义基础类型与 fmt.Stringer 归一化为 OTLP 原生标量。
+type otlpRecordAdapter struct {
 	slog.Handler
 }
 
-func (h otlpTraceAttrStripper) Handle(ctx context.Context, record slog.Record) error {
-	if !trace.SpanContextFromContext(ctx).IsValid() {
-		return h.Handler.Handle(ctx, record)
-	}
+func (h otlpRecordAdapter) Handle(ctx context.Context, record slog.Record) error {
+	hasValidSpan := trace.SpanContextFromContext(ctx).IsValid()
 	cleaned := slog.NewRecord(record.Time, record.Level, record.Message, record.PC)
 	record.Attrs(func(attr slog.Attr) bool {
-		if attr.Key == "trace_id" || attr.Key == "span_id" {
+		if hasValidSpan && (attr.Key == "trace_id" || attr.Key == "span_id") {
 			return true
 		}
-		cleaned.AddAttrs(attr)
+		cleaned.AddAttrs(normalizeAttr(attr))
 		return true
 	})
 	return h.Handler.Handle(ctx, cleaned)
 }
 
-func (h otlpTraceAttrStripper) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return otlpTraceAttrStripper{Handler: h.Handler.WithAttrs(attrs)}
+func (h otlpRecordAdapter) WithAttrs(attrs []slog.Attr) slog.Handler {
+	normalized := make([]slog.Attr, len(attrs))
+	for i, attr := range attrs {
+		normalized[i] = normalizeAttr(attr)
+	}
+	return otlpRecordAdapter{Handler: h.Handler.WithAttrs(normalized)}
 }
 
-func (h otlpTraceAttrStripper) WithGroup(name string) slog.Handler {
+func (h otlpRecordAdapter) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	return otlpTraceAttrStripper{Handler: h.Handler.WithGroup(name)}
+	return otlpRecordAdapter{Handler: h.Handler.WithGroup(name)}
+}
+
+func normalizeAttr(attr slog.Attr) slog.Attr {
+	val := attr.Value.Resolve()
+	switch val.Kind() {
+	case slog.KindGroup:
+		group := val.Group()
+		normalized := make([]slog.Attr, len(group))
+		for i, sub := range group {
+			normalized[i] = normalizeAttr(sub)
+		}
+		return slog.GroupAttrs(attr.Key, normalized...)
+	case slog.KindAny:
+		return slog.Attr{Key: attr.Key, Value: normalizeAny(val.Any())}
+	default:
+		if val.Kind() != attr.Value.Kind() {
+			return slog.Attr{Key: attr.Key, Value: val}
+		}
+		return attr
+	}
+}
+
+func normalizeAny(raw any) slog.Value {
+	if raw == nil {
+		return slog.AnyValue(nil)
+	}
+	switch raw.(type) {
+	case bool, string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr, float32, float64, time.Duration, time.Time, []byte, error:
+		return slog.AnyValue(raw)
+	}
+
+	rv := reflect.ValueOf(raw)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		if rv.IsNil() {
+			return slog.AnyValue(nil)
+		}
+	}
+	if s, ok := raw.(fmt.Stringer); ok {
+		return slog.StringValue(s.String())
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		return slog.StringValue(rv.String())
+	case reflect.Bool:
+		return slog.BoolValue(rv.Bool())
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return slog.Int64Value(rv.Int())
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return slog.Uint64Value(rv.Uint())
+	case reflect.Float32, reflect.Float64:
+		return slog.Float64Value(rv.Float())
+	default:
+		return slog.AnyValue(raw)
+	}
 }

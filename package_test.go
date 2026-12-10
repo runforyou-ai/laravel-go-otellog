@@ -13,9 +13,11 @@ import (
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
+	"go.laravel.com/event"
 	"go.laravel.com/laraveltest"
 	"go.laravel.com/log"
 	"go.laravel.com/routing"
+	"go.laravel.com/schedule"
 	"go.laravel.com/tracing"
 	"go.laravel.com/web"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -123,7 +125,19 @@ func logRecordAttrs(rec *logspb.LogRecord) map[string]string {
 	return out
 }
 
-func newApp(t testing.TB, pkg *otellog.Package, env map[string]string, extra ...laraveltest.Option) *laraveltest.Client {
+type protocolID string
+
+type statusCode int
+
+type customStringer struct {
+	label string
+}
+
+func (s *customStringer) String() string {
+	return s.label
+}
+
+func newApp(t testing.TB, pkg *otellog.Package, env map[string]string, extra ...laraveltest.Option) (*laraveltest.Client, *slog.Logger) {
 	t.Helper()
 
 	baseEnv := map[string]string{
@@ -169,8 +183,16 @@ func newApp(t testing.TB, pkg *otellog.Package, env map[string]string, extra ...
 					ctx, span := tracing.Start(ctx, "test.op")
 					defer span.End()
 
+					var nilStringer *customStringer
 					appLogger.DebugContext(ctx, "debug skipped")
-					appLogger.InfoContext(ctx, "gateway relay", "provider", "OpenCode", "status", 200)
+					appLogger.InfoContext(ctx, "gateway relay",
+						"provider", "OpenCode",
+						"status", statusCode(200),
+						"protocol", protocolID("openai.chat_completions"),
+						"label", &customStringer{label: "primary"},
+						"empty_label", nilStringer,
+						slog.Group("meta", "upstream_protocol", protocolID("translate.translate")),
+					)
 					appLogger.WarnContext(ctx, "slow upstream", "attempts", 2)
 					return web.Text("ok")
 				})
@@ -178,7 +200,7 @@ func newApp(t testing.TB, pkg *otellog.Package, env map[string]string, extra ...
 		},
 	}, opts...)
 	t.Cleanup(func() { _ = pkg.Shutdown(context.Background()) })
-	return client
+	return client, appLogger
 }
 
 func TestExportsStructuredLogsWithTraceContextAndHeaders(t *testing.T) {
@@ -186,7 +208,7 @@ func TestExportsStructuredLogsWithTraceContextAndHeaders(t *testing.T) {
 
 	rec := newMockOTLPReceiver(t)
 	pkg := otellog.New()
-	client := newApp(t, pkg, map[string]string{
+	client, _ := newApp(t, pkg, map[string]string{
 		"OTEL_EXPORTER_OTLP_ENDPOINT": rec.server.URL + "/api/default",
 		"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Basic%20dGVzdDp0b2tlbg==,stream-name=omi-router",
 		"OTEL_SERVICE_NAME":           "omi-router",
@@ -245,7 +267,7 @@ func TestExportsStructuredLogsWithTraceContextAndHeaders(t *testing.T) {
 	}
 
 	attrs := logRecordAttrs(relayRec)
-	if attrs["provider"] != "OpenCode" || attrs["status"] != "200" || attrs["tenant"] != "acme" || attrs["model"] != "gpt-5" || attrs["request_id"] != reqID {
+	if attrs["provider"] != "OpenCode" || attrs["status"] != "200" || attrs["protocol"] != "openai.chat_completions" || attrs["label"] != "primary" || attrs["tenant"] != "acme" || attrs["model"] != "gpt-5" || attrs["request_id"] != reqID {
 		t.Fatalf("unexpected log attributes: %+v", attrs)
 	}
 	if _, hasDupTrace := attrs["trace_id"]; hasDupTrace {
@@ -253,6 +275,26 @@ func TestExportsStructuredLogsWithTraceContextAndHeaders(t *testing.T) {
 	}
 	if warnRec.SeverityNumber < logspb.SeverityNumber_SEVERITY_NUMBER_WARN {
 		t.Fatalf("expected WARN severity number for slow upstream, got %v", warnRec.SeverityNumber)
+	}
+
+	rec2 := newMockOTLPReceiver(t)
+	pkg2 := otellog.New()
+	client2, logger2 := newApp(t, pkg2, map[string]string{
+		"OTEL_EXPORTER_OTLP_ENDPOINT": rec2.server.URL + "/api/default",
+	})
+	logger2.InfoContext(client2.Context(), "scheduled tick finished")
+	if err := event.Dispatch(client2.Context(), schedule.TaskFinished{}); err != nil {
+		t.Fatalf("dispatch schedule.TaskFinished failed: %v", err)
+	}
+	recs2, _, _ := rec2.allRecords()
+	foundScheduled := false
+	for _, r := range recs2 {
+		if attrStringValue(r.Body) == "scheduled tick finished" {
+			foundScheduled = true
+		}
+	}
+	if !foundScheduled {
+		t.Fatal("expected schedule.TaskFinished listener to flush buffered logs without manual Shutdown")
 	}
 }
 
@@ -262,7 +304,7 @@ func TestPackageLevelOverrideAndDisabledModes(t *testing.T) {
 	t.Run("package level override enables debug for caller package", func(t *testing.T) {
 		rec := newMockOTLPReceiver(t)
 		pkg := otellog.New()
-		client := newApp(t, pkg, map[string]string{
+		client, _ := newApp(t, pkg, map[string]string{
 			"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": rec.server.URL + "/api/default/v1/logs",
 			"OTEL_EXPORTER_OTLP_LOGS_HEADERS":  "x-custom=ok",
 			"LOG_LEVEL":                        "warning,laravel-go-otellog_test=debug",
@@ -295,7 +337,7 @@ func TestPackageLevelOverrideAndDisabledModes(t *testing.T) {
 			{"OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:1/api/default", "OTEL_LOGS_EXPORTER": "none"},
 		} {
 			pkg := otellog.New()
-			client := newApp(t, pkg, env)
+			client, _ := newApp(t, pkg, env)
 			client.Get("/test-log").AssertOK()
 			if err := pkg.Shutdown(context.Background()); err != nil {
 				t.Fatalf("Shutdown with disabled config %+v failed: %v", env, err)

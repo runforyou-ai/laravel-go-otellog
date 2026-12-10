@@ -7,7 +7,7 @@
 - **与框架 Tracing 完全对称**：自动读取 `OTEL_EXPORTER_OTLP_ENDPOINT`（自动追加 `/v1/logs`）、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`、`OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_EXPORTER_OTLP_LOGS_HEADERS` 与 `OTEL_SERVICE_NAME`，无需为日志单独配置宿主机采集规则。
 - **完整保留上下文与链路关联**：通过 `web.LogHandler` 与 `otelslog` 桥接，每条日志自动携带 `request_id`、命令/任务标签、`log.With(...)` 上下文属性，并将活跃 OpenTelemetry Span 的原生 `TraceId` / `SpanId` 写入 OTLP `LogRecord`。
 - **尊重 `LOG_LEVEL` 与测试静默约定**：默认遵循宿主 `LOG_LEVEL` 及包级覆盖规则（如 `info,gateway=debug`）；当 `OTEL_SDK_DISABLED=true`、`OTEL_LOGS_EXPORTER=none` 或未配置端点时自动跳过，测试与本地开发零外发、零阻塞。
-- **全生命周期安全刷盘**：内置优雅停机 `Tick`（`RunOnShutdown`）与 `otellog.Run` 入口，长驻 Web、队列 Worker 与 `schedule:run` 等短命命令退出前均自动刷盘并关闭连接。
+- **自动归一化属性与生命周期刷盘**：自动将自定义别名基础类型与 `fmt.Stringer` 转为原生 OTLP 标量；无需修改 `main.go`，内部通过 `RunOnShutdown` Tick 与 `schedule.TaskFinished` 事件监听在优雅停机及定时任务完成时自动刷盘。
 
 ## 安装与接入
 
@@ -34,19 +34,19 @@ func Options() laravel.Options {
 }
 ```
 
-在 `main.go` 中使用 `otellog.Run`（除 `serve` 优雅停机自动刷盘外，同样覆盖 `schedule:run`、`migrate` 等短命 CLI 命令）：
+`main.go` 保持官方标准单行 `laravel.Run(bootstrap.Options())`：
 
 ```go
 package main
 
 import (
-	otellog "github.com/runforyou-ai/laravel-go-otellog"
+	laravel "go.laravel.com"
 
 	"app/bootstrap"
 )
 
 func main() {
-	otellog.Run(bootstrap.Options())
+	laravel.Run(bootstrap.Options())
 }
 ```
 
