@@ -117,11 +117,23 @@ func attrStringValue(v *commonpb.AnyValue) string {
 	}
 }
 
+func collectAttrs(prefix string, kvs []*commonpb.KeyValue, out map[string]string) {
+	for _, kv := range kvs {
+		key := kv.Key
+		if prefix != "" {
+			key = prefix + "." + kv.Key
+		}
+		if kvList := kv.Value.GetKvlistValue(); kvList != nil {
+			collectAttrs(key, kvList.Values, out)
+			continue
+		}
+		out[key] = attrStringValue(kv.Value)
+	}
+}
+
 func logRecordAttrs(rec *logspb.LogRecord) map[string]string {
 	out := make(map[string]string, len(rec.Attributes))
-	for _, kv := range rec.Attributes {
-		out[kv.Key] = attrStringValue(kv.Value)
-	}
+	collectAttrs("", rec.Attributes, out)
 	return out
 }
 
@@ -267,7 +279,7 @@ func TestExportsStructuredLogsWithTraceContextAndHeaders(t *testing.T) {
 	}
 
 	attrs := logRecordAttrs(relayRec)
-	if attrs["provider"] != "OpenCode" || attrs["status"] != "200" || attrs["protocol"] != "openai.chat_completions" || attrs["label"] != "primary" || attrs["tenant"] != "acme" || attrs["model"] != "gpt-5" || attrs["request_id"] != reqID {
+	if attrs["provider"] != "OpenCode" || attrs["status"] != "200" || attrs["protocol"] != "openai.chat_completions" || attrs["meta.upstream_protocol"] != "translate.translate" || attrs["label"] != "primary" || attrs["tenant"] != "acme" || attrs["model"] != "gpt-5" || attrs["request_id"] != reqID {
 		t.Fatalf("unexpected log attributes: %+v", attrs)
 	}
 	if _, hasDupTrace := attrs["trace_id"]; hasDupTrace {
@@ -326,7 +338,7 @@ func TestPackageLevelOverrideAndDisabledModes(t *testing.T) {
 			}
 		}
 		if !foundDebug {
-			t.Fatal("expected otellog_test=debug override to export debug log")
+			t.Fatal("expected laravel-go-otellog_test=debug override to export debug log")
 		}
 	})
 

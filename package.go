@@ -362,16 +362,13 @@ func parseKeyValues(value string) (map[string]string, error) {
 }
 
 func withTimeoutIfNone(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, timeout)
 }
 
-// loggedExporter 将导出错误直接写入 stderr，避免写回 slog 触发循环导出。
+// loggedExporter 将 OTLP 日志导出失败信息直接写入 stderr。
 type loggedExporter struct {
 	sdklog.Exporter
 }
@@ -463,7 +460,7 @@ func callerPackage(pc uintptr) string {
 	return prefix + pkgPart
 }
 
-// otlpRecordAdapter 在存在有效 Trace 上下文时移除冗余字符串 trace_id/span_id 属性，并将自定义基础类型与 fmt.Stringer 归一化为 OTLP 原生标量。
+// otlpRecordAdapter 将记录属性中的自定义基础类型与 fmt.Stringer 归一化为 OTLP 原生标量，存在有效 Trace 上下文时交由 otelslog 写入原生 Trace 字段。
 type otlpRecordAdapter struct {
 	slog.Handler
 }
@@ -509,10 +506,7 @@ func normalizeAttr(attr slog.Attr) slog.Attr {
 	case slog.KindAny:
 		return slog.Attr{Key: attr.Key, Value: normalizeAny(val.Any())}
 	default:
-		if val.Kind() != attr.Value.Kind() {
-			return slog.Attr{Key: attr.Key, Value: val}
-		}
-		return attr
+		return slog.Attr{Key: attr.Key, Value: val}
 	}
 }
 

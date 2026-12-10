@@ -4,10 +4,10 @@
 
 ## 特性
 
-- **与框架 Tracing 完全对称**：自动读取 `OTEL_EXPORTER_OTLP_ENDPOINT`（自动追加 `/v1/logs`）、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`、`OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_EXPORTER_OTLP_LOGS_HEADERS` 与 `OTEL_SERVICE_NAME`，无需为日志单独配置宿主机采集规则。
+- **复用标准 OTLP 环境变量**：自动读取 `OTEL_EXPORTER_OTLP_ENDPOINT`（自动追加 `/v1/logs`）、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`、`OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_EXPORTER_OTLP_LOGS_HEADERS` 与 `OTEL_SERVICE_NAME`，由应用直接导出结构化日志。
 - **完整保留上下文与链路关联**：通过 `web.LogHandler` 与 `otelslog` 桥接，每条日志自动携带 `request_id`、命令/任务标签、`log.With(...)` 上下文属性，并将活跃 OpenTelemetry Span 的原生 `TraceId` / `SpanId` 写入 OTLP `LogRecord`。
-- **尊重 `LOG_LEVEL` 与测试静默约定**：默认遵循宿主 `LOG_LEVEL` 及包级覆盖规则（如 `info,gateway=debug`）；当 `OTEL_SDK_DISABLED=true`、`OTEL_LOGS_EXPORTER=none` 或未配置端点时自动跳过，测试与本地开发零外发、零阻塞。
-- **自动归一化属性与生命周期刷盘**：自动将自定义别名基础类型与 `fmt.Stringer` 转为原生 OTLP 标量；无需修改 `main.go`，内部通过 `RunOnShutdown` Tick 与 `schedule.TaskFinished` 事件监听在优雅停机及定时任务完成时自动刷盘。
+- **遵循 `LOG_LEVEL` 与开关控制**：读取宿主 `LOG_LEVEL` 及包级覆盖规则（如 `info,gateway=debug`）；在 `OTEL_SDK_DISABLED=true`、`OTEL_LOGS_EXPORTER=none` 或未配置端点时关闭导出。
+- **属性归一化与自动刷盘**：将自定义别名基础类型与 `fmt.Stringer` 转为原生 OTLP 标量，并通过 `RunOnShutdown` Tick 与 `schedule.TaskFinished` 事件监听在优雅停机及定时任务完成时自动刷盘。
 
 ## 安装与接入
 
@@ -34,7 +34,7 @@ func Options() laravel.Options {
 }
 ```
 
-`main.go` 保持官方标准单行 `laravel.Run(bootstrap.Options())`：
+标准入口文件 `main.go`：
 
 ```go
 package main
